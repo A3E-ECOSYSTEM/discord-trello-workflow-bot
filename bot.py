@@ -1,152 +1,170 @@
-"""
-Discord <-> Trello workflow bot.
+﻿"""Discord + Trello workflow bot — hands-free task pipeline.
 
-Keeps a Trello board and a Discord server in sync:
-  /task add   - create a card on the board (auto-posts to #task-feed)
-  /task list  - show open cards, grouped by list
-  /task done  - move a card to the Done list
-  /board      - render a live dashboard embed (counts per list, recent activity)
-  /sync       - force a full board pull (runs automatically every 5 min)
+Watches a Discord channel, turns every message into a Trello card, and keeps
+the board in sync with reactions and slash commands. Built to run headless
+24/7 on a $5 VPS or a Raspberry Pi.
 
-Every state change is appended to activity.log so the team has an audit trail
-without leaving Discord.
+Flow:
+  1. Any new message in WATCH_CHANNEL_ID becomes a card in INBOX_LIST.
+  2. Reacting with a Trello list's emoji (or /move) moves the card there.
+  3. /digest posts a daily summary of the board back into Discord.
 
-Setup: see README.md. Needs DISCORD_TOKEN, TRELLO_KEY, TRELLO_TOKEN, TRELLO_BOARD.
+Auth: OAuth2 bot token + Trello API key/token. No third-party services.
 """
 
 import asyncio
-import json
+import logging
 import os
-import time
-from datetime import datetime, timezone
 
+import aiohttp
 import discord
-import requests
 from discord import app_commands
-from discord.ext import tasks
 
-TRELLO = "https://api.trello.com/1"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("dtb")
 
+DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
+DISCORD_GUILD_ID = int(os.environ["DISCORD_GUILD_ID"])
+WATCH_CHANNEL_ID = int(os.environ["WATCH_CHANNEL_ID"])
 
-def tget(path, **params):
-    params.update(key=os.environ["TRELLO_KEY"], token=os.environ["TRELLO_TOKEN"])
-    r = requests.get(f"{TRELLO}{path}", params=params, timeout=15)
-    r.raise_for_status()
-    return r.json()
+TRELLO_KEY = os.environ["TRELLO_KEY"]
+TRELLO_TOKEN = os.environ["TRELLO_TOKEN"]
+TRELLO_BASE = "https://api.trello.com/1"
 
-
-def tpost(path, **params):
-    params.update(key=os.environ["TRELLO_KEY"], token=os.environ["TRELLO_TOKEN"])
-    r = requests.post(f"{TRELLO}{path}", params=params, timeout=15)
-    r.raise_for_status()
-    return r.json()
-
-
-def tput(path, **params):
-    params.update(key=os.environ["TRELLO_KEY"], token=os.environ["TRELLO_TOKEN"])
-    r = requests.put(f"{TRELLO}{path}", params=params, timeout=15)
-    r.raise_for_status()
-    return r.json()
-
-
-def log_activity(what):
-    line = f"{datetime.now(timezone.utc).isoformat()}  {what}\n"
-    with open("activity.log", "a", encoding="utf-8") as f:
-        f.write(line)
-
-
-def board_snapshot():
-    board = tget(f"/boards/{os.environ['TRELLO_BOARD']}")
-    lists = {l["id"]: l["name"] for l in board["lists"] if not l["closed"]}
-    cards = tget(f"/boards/{os.environ['TRELLO_BOARD']}/cards",
-                 filter="open", fields="name,idList,labels,due")
-    by_list = {name: [] for name in lists.values()}
-    for c in cards:
-        by_list.setdefault(lists.get(c["idList"], "?"), []).append(c)
-    return board, lists, cards, by_list
-
-
-def find_list_id(lists, name):
-    for lid, lname in lists.items():
-        if lname.strip().lower() == name.strip().lower():
-            return lid
-    return None
-
+# Map reaction emoji -> Trello list. Override via EMOJI_LIST_MAP env:
+# "✅=Done,🔥=Urgent,👀=Review"
+EMOJI_LIST_MAP = {}
+for pair in os.environ.get("EMOJI_LIST_MAP", "").split(","):
+    if "=" in pair:
+        emoji, list_name = pair.split("=", 1)
+        EMOJI_LIST_MAP[emoji.strip()] = list_name.strip()
 
 intents = discord.Intents.default()
+intents.message_content = True
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
+
+_lists_cache: dict[str, str] = {}
+
+
+async def trello(method: str, path: str, **params):
+    url = f"{TRELLO_BASE}{path}"
+    q = {"key": TRELLO_KEY, "token": TRELLO_TOKEN, **params}
+    async with aiohttp.ClientSession() as s:
+        async with s.request(method, url, params=q) as r:
+            r.raise_for_status()
+            return await r.json()
+
+
+async def load_lists(board_id: str) -> dict[str, str]:
+    """Fetch board lists, return {name: id} and cache id->name."""
+    global _lists_cache
+    lists = await trello("GET", f"/boards/{board_id}/lists", fields="name,id")
+    _lists_cache = {l["id"]: l["name"] for l in lists}
+    return {l["name"]: l["id"] for l in lists}
+
+
+async def create_card(list_id: str, title: str, desc: str):
+    return await trello(
+        "POST", "/cards", idList=list_id, name=title[:160], desc=desc
+    )
 
 
 @client.event
 async def on_ready():
     await tree.sync()
-    log_activity(f"bot online as {client.user}")
-    sync_board.start()
+    log.info("Logged in as %s", client.user)
 
 
-@tasks.loop(minutes=5)
-async def sync_board():
-    try:
-        _, lists, cards, _ = board_snapshot()
-        ch = client.get_channel(int(os.environ.get("TASK_FEED_CHANNEL", "0")))
-        if ch:
-            embed = discord.Embed(title="Board sync", color=0x2b9e3e,
-                                  timestamp=datetime.now(timezone.utc))
-            embed.description = f"{len(cards)} open cards across {len(lists)} lists."
-            await ch.send(embed=embed)
-    except Exception as e:
-        log_activity(f"sync error: {e}")
+@client.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+    if message.channel.id != WATCH_CHANNEL_ID:
+        return
+    board_id = os.environ.get("TRELLO_BOARD_ID")
+    if not board_id:
+        return
+    lists = await load_lists(board_id)
+    inbox = lists.get(os.environ.get("INBOX_LIST", "Inbox"))
+    if not inbox:
+        log.warning("Inbox list not found on board")
+        return
+    content = message.content or message.clean_content
+    if not content.strip():
+        return
+    author = message.author.display_name
+    card = await create_card(inbox, f"{author}: {content}", message.jump_url)
+    await message.add_reaction("📥")
+    log.info("Card %s created from message by %s", card["id"], author)
 
 
-@tree.command(name="task", description="Manage Trello cards from Discord")
-@app_commands.describe(action="add, list or done")
-@app_commands.describe(title="Card title (for add)")
-@app_commands.describe(card="Card name (for done)")
-async def task(interaction: discord.Interaction, action: str,
-               title: str = None, card: str = None):
-    await interaction.response.defer(ephemeral=True)
-    try:
-        _, lists, cards, by_list = board_snapshot()
-        action = action.lower()
-        if action == "add":
-            target = find_list_id(lists, os.environ.get("TRELLO_INBOX_LIST", "To Do"))
-            c = tpost("/cards", idList=target, name=title)
-            log_activity(f"{interaction.user} added card '{title}'")
-            await interaction.followup.send(f"Added **{title}** to the board.")
-        elif action == "list":
-            lines = []
-            for lname, lcards in by_list.items():
-                if lcards:
-                    lines.append(f"**{lname}** ({len(lcards)}): " +
-                                 ", ".join(c["name"] for c in lcards[:8]))
-            await interaction.followup.send("\n".join(lines) or "Board is empty.")
-        elif action == "done":
-            match = next((c for c in cards if c["name"].lower() == (card or "").lower()), None)
-            if not match:
-                await interaction.followup.send(f"No open card named **{card}**.")
-                return
-            done = find_list_id(lists, os.environ.get("TRELLO_DONE_LIST", "Done"))
-            tput(f"/cards/{match['id']}", idList=done)
-            log_activity(f"{interaction.user} completed card '{card}'")
-            await interaction.followup.send(f"Moved **{card}** to Done.")
-    except Exception as e:
-        await interaction.followup.send(f"Trello error: {e}")
+@client.event
+async def on_reaction_add(reaction: discord.Reaction, user: discord.User):
+    if user.bot or reaction.message.id == os.environ.get("DIGEST_MSG_ID"):
+        return
+    emoji = str(reaction.emoji)
+    if emoji not in EMOJI_LIST_MAP:
+        return
+    msg = reaction.message
+    board_id = os.environ.get("TRELLO_BOARD_ID")
+    if not board_id:
+        return
+    # Find the card this message created (desc contains jump_url), move it.
+    cards = await trello(
+        "GET",
+        f"/boards/{board_id}/cards",
+        fields="id,name,idList",
+        filter="open",
+    )
+    for card in cards:
+        if msg.jump_url in (card.get("desc") or ""):
+            lists = await load_lists(board_id)
+            target = lists.get(EMOJI_LIST_MAP[emoji])
+            if target:
+                await trello("PUT", f"/cards/{card['id']}", idList=target)
+                log.info("Card %s moved to %s", card["id"], EMOJI_LIST_MAP[emoji])
+            break
 
 
-@tree.command(name="board", description="Live dashboard of the Trello board")
-async def board_cmd(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=True)
-    b, lists, cards, by_list = board_snapshot()
-    embed = discord.Embed(title=f"Dashboard - {b['name']}", color=0x0079bf,
-                          timestamp=datetime.now(timezone.utc))
-    for lname, lcards in by_list.items():
-        embed.add_field(name=f"{lname} ({len(lcards)})",
-                        value="\n".join(f"- {c['name']}" for c in lcards[:5]) or "-",
-                        inline=True)
-    embed.set_footer(text=f"{len(cards)} open cards total")
-    await interaction.followup.send(embed=embed)
+@tree.command(name="move", description="Move the last card from this channel to a list")
+@app_commands.describe(list_name="Target Trello list name")
+async def move(cmd: discord.Interaction, list_name: str):
+    board_id = os.environ.get("TRELLO_BOARD_ID")
+    if not board_id:
+        await cmd.response.send_message("TRELLO_BOARD_ID not set", ephemeral=True)
+        return
+    lists = await load_lists(board_id)
+    target = lists.get(list_name)
+    if not target:
+        await cmd.response.send_message(f"No list named {list_name}", ephemeral=True)
+        return
+    cards = await trello("GET", f"/boards/{board_id}/cards", fields="id,name,desc")
+    for card in cards:
+        if cmd.channel.jump_url in (card.get("desc") or ""):
+            await trello("PUT", f"/cards/{card['id']}", idList=target)
+            await cmd.response.send_message(f"Moved {card['name']} to {list_name}")
+            return
+    await cmd.response.send_message("No card found for this channel", ephemeral=True)
+
+
+@tree.command(name="digest", description="Post a board summary into this channel")
+async def digest(cmd: discord.Interaction):
+    board_id = os.environ.get("TRELLO_BOARD_ID")
+    if not board_id:
+        await cmd.response.send_message("TRELLO_BOARD_ID not set", ephemeral=True)
+        return
+    board = await trello("GET", f"/boards/{board_id}", fields="name")
+    lists = await load_lists(board_id)
+    cards = await trello("GET", f"/boards/{board_id}/cards", fields="name,idList")
+    by_list: dict[str, list[str]] = {}
+    for c in cards:
+        by_list.setdefault(_lists_cache.get(c["idList"], "?"), []).append(c["name"])
+    lines = [f"**{board['name']} digest** — {len(cards)} open cards"]
+    for lname, names in by_list.items():
+        lines.append(f"- {lname}: {len(names)}")
+    await cmd.response.send_message("\n".join(lines))
 
 
 if __name__ == "__main__":
-    client.run(os.environ["DISCORD_TOKEN"])
+    client.run(DISCORD_TOKEN)

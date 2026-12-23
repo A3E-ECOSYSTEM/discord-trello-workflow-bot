@@ -1,2 +1,2 @@
 discord.py>=2.3
-requests>=2.31
+aiohttp>=3.9
