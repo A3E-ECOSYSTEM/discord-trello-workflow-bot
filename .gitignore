@@ -1,3 +1,6 @@
-.env
+settings.local
+venv/
 __pycache__/
-*.pyc
+media/
+backups/
+rec/

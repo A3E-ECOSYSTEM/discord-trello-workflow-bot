@@ -1,0 +1,37 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Production board</title>
+<style>
+:root{--bg:#f4f5f2;--ink:#1d2321;--mute:#66706c;--line:#dfe3de;--card:#fff;--go:#0b6b4f;--warn:#a2410a}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 "Segoe UI",system-ui,sans-serif}
+#cap{background:#16201c;color:#fff;padding:13px 28px;font-size:18px;min-height:53px;display:none}
+main{padding:22px 28px;max-width:1500px;margin:auto}h1{font-size:22px;margin:0}h2{font-size:15px;margin:0 0 10px}
+.top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:18px}.mute{color:var(--mute);font-size:13px}
+.need{display:grid;gap:8px;margin-bottom:22px}.row{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--go);border-radius:6px;padding:12px 16px;display:flex;gap:14px;align-items:center;min-height:56px}
+.row b{flex:1}.row button{border:1px solid var(--go);background:var(--go);color:#fff;border-radius:5px;padding:7px 14px;font:inherit;cursor:pointer}.row button.alt{background:#fff;color:var(--go)}
+.board{display:grid;grid-template-columns:repeat(7,1fr);gap:10px;margin-bottom:22px}.col{background:#eaede8;border-radius:6px;padding:10px;min-height:215px}
+.col h3{font-size:13px;margin:0 0 8px;display:flex;justify-content:space-between}.card{background:var(--card);border:1px solid var(--line);border-radius:5px;padding:9px 10px;margin-bottom:8px;font-size:13px}
+.card .s{color:var(--go);margin-top:3px}.card .n{color:var(--warn);margin-top:3px}.card .w{color:var(--mute)}
+.two{display:grid;grid-template-columns:1.6fr 1fr;gap:22px}table{width:100%;border-collapse:collapse;font-size:13px}td{padding:5px 8px 5px 0;border-top:1px solid var(--line);vertical-align:top}
+.bar{height:8px;background:#dfe3de;border-radius:4px;overflow:hidden;margin:6px 0 16px}.bar i{display:block;height:100%;background:var(--go)}
+@media(max-width:900px){.board,.two{grid-template-columns:1fr}.col{min-height:0}}
+</style><div id="cap"></div><main><div class="top"><h1>Production board</h1><span class="mute" id="lv"></span></div>
+<h2 id="nh"></h2><div class="need" id="need"></div><div class="board" id="board"></div>
+<div class="two"><section><h2>Every decision, in order</h2><table id="log"></table></section>
+<section><h2>Voiceover characters used</h2><div id="ch" class="mute"></div><div class="bar"><i id="cb"></i></div><h2>Exceptions</h2><div id="ex" class="mute"></div></section></div></main>
+<script>
+const $=i=>document.getElementById(i),E=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const ST=["titles","clips","scripts","voiceover","edit","thumbnails","publish"],W=s=>s.replace(/_/g," ");
+const WAIT={owner_review:"waiting on you",manager_review:"with the manager",assign:"needs assigning",working:"being worked on",owner_action:"waiting on you",pick_quantity:"pick 1, 2 or 3",generating:"generating voice"};
+async function act(id,version,action,pkg){let note="";if(action==="back"){note=prompt("What needs to change?")||"";if(!note)return}
+const r=await fetch("/api/act",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,version,action,package:pkg,note})});if(!r.ok)alert((await r.json().catch(()=>({why:"This link is read-only."}))).why);load()}
+async function load(){const d=await(await fetch("/api/state")).json(),P=d.projects;$("lv").textContent=d.level==="admin"?"Owner link":"Read-only link";
+$("cap").style.display=d.banner?"block":"none";$("cap").textContent=d.banner;
+const n=P.filter(p=>["owner_review","owner_action","pick_quantity"].includes(p.state));$("nh").textContent=n.length?`Waiting on you (${n.length})`:"Nothing is waiting on you";
+$("need").innerHTML=n.map(p=>{const a=p.stage==="titles"?[["approve_title","Approve title"]]:p.state==="owner_review"?[["approve","Approve this version"],["back","Send back"]]:p.stage==="publish"?[["posted","Mark as posted"]]:[];
+const t=p.stage==="voiceover"?"Get Voiceover, or attach audio":p.state==="pick_quantity"?"Pick how many thumbnails":p.package?"files "+p.package.slice(0,8):"";
+return `<div class="row"><b>${E(p.title)}</b><span class="mute">${W(p.stage)} ${E(t)}</span>${d.level==="admin"?a.map(([k,l],i)=>`<button class="${i?"alt":""}" onclick="act(${p.id},${p.version},'${k}','${p.package}')">${l}</button>`).join(""):""}</div>`}).join("");
+$("board").innerHTML=ST.map(s=>{const c=P.filter(p=>p.stage===s);return `<div class="col"><h3><span>${s[0].toUpperCase()+s.slice(1)}</span><span class="mute">${c.length||""}</span></h3>${c.map(p=>`<div class="card"><b>${E(p.title)}</b><div class="s">${WAIT[p.state]||W(p.state)}</div>${p.work.map(w=>`<div class="w">${E(w.user)} ${w.sent?"sent v"+w.revision:w.revision?"revising v"+w.revision:"working"}</div>`).join("")}${p.note?`<div class="n">${E(p.note)}</div>`:""}</div>`).join("")}</div>`}).join("");
+$("log").innerHTML=d.log.slice(0,9).map(l=>`<tr><td class="mute">${new Date(l.at*1000).toLocaleTimeString()}</td><td>${E(l.actor)}</td><td>${E(l.action)}</td><td class="mute">${E(l.title)}${l.detail?": "+E(l.detail):""}</td></tr>`).join("");
+$("ch").textContent=d.chars.toLocaleString()+" of "+d.cap.toLocaleString()+" this month";$("cb").style.width=Math.min(100,d.chars/d.cap*100)+"%";
+$("ex").innerHTML=d.exceptions.map(x=>`<div>#${x.project} ${E(x.what)}</div>`).join("")||"None"}
+load();setInterval(load,700);
+</script></html>

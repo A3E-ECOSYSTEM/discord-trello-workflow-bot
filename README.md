@@ -1,50 +1,47 @@
-# Discord <-> Trello Workflow Bot
+# Production pipeline bot: Discord + Trello + SQLite + Owner dashboard
 
-Keeps a Trello board and a Discord server in sync. Tasks created or completed
-in Discord update Trello instantly; a live dashboard embed shows board state
-anytime; every change is written to an audit log.
+Runs a YouTube production line from title to published video. The Owner only sees work a manager has marked
+100% ready. Built around one rule: **SQLite decides, Discord and Trello display.**
 
-## Commands
+```
+titles -> clips (2 finders) -> scripts -> voiceover -> edit -> thumbnails (1-3) -> publish
+             |  ^                |  ^                    |  ^        |  ^
+             v  |                v  |                    v  |        v  |
+          manager <-> owner   manager <-> owner   video manager <-> owner   owner
+```
 
-| Command | What it does |
-|---|---|
-| `/task add title:...` | Creates a card in your inbox list (default "To Do") and logs it |
-| `/task list` | Shows open cards grouped by list |
-| `/task done card:...` | Moves a card to your Done list |
-| `/board` | Dashboard embed: card counts and titles per list |
-| auto-sync | Board snapshot posted to your task-feed channel every 5 minutes |
+![Owner dashboard](docs/dashboard.png)
 
-## Setup (about 15 minutes)
+## See it run (no accounts or keys)
 
-1. **Discord bot**: discord.com/developers -> New Application -> Bot -> copy token.
-   Invite it with the `bot` + `applications.commands` scopes and Messages permission.
-2. **Trello key/token**: https://trello.com/power-ups/admin -> new power-up ->
-   API key -> Token (gets a token scoped to your account).
-3. **Board id**: open your board, then
-   `https://api.trello.com/1/boards/<BOARD_ID>/lists?key=...&token=...` to confirm ids.
-4. Copy `.env.example` to `.env`, fill in the four values, then:
-
-```bash
+```
 pip install -r requirements.txt
-python bot.py
+python demo.py          # opens the real dashboard and plays one project through every stage
+python -m pytest        # 24 tests
 ```
 
-## Config (.env)
+The demo uses stand-ins for Discord, Trello and ElevenLabs. The engine and dashboard are the real code.
 
-```
-DISCORD_TOKEN=...
-TRELLO_KEY=...
-TRELLO_TOKEN=...
-TRELLO_BOARD=...
-TRELLO_INBOX_LIST=To Do        # where /task add puts cards
-TRELLO_DONE_LIST=Done          # where /task done moves cards
-TASK_FEED_CHANNEL=123456789    # channel id for the 5-min sync post (optional)
-```
+## How it stays correct
 
-## Notes
+| Risk | What stops it |
+|---|---|
+| Two finders submit at the same second | Each finder owns a slot. The slot is the lock, so neither submission can overwrite or block the other. Tested 25 times in a row with simultaneous threads. |
+| Double or repeated clicks | Every button carries the card version. The first click moves the version, the rest are refused. |
+| Approving an old message after a revision | Approval carries a fingerprint of the exact files. Old button or old files: refused, with the reason. |
+| Send-back loops | One loop for clips, scripts and edits. The manager can reopen one slot without disturbing the other person. |
+| Accidental ElevenLabs spend | Only the Owner's click can call it. The request is recorded before the call, one charge per script, a monthly character cap, and no automatic retry. |
+| Trello or Discord is down | Changes wait in an outbox saved with the decision. Retries back off, then show on the dashboard as an exception. |
+| Someone drags a Trello card | Webhooks are signature-checked. The card is put back; a drag never changes a stage. |
+| Channel spam | One panel per manager and owner channel, edited in place and found again after a restart. |
+| Data loss | Backups every 6 hours, each one opened and integrity-checked. Restore is tested. |
 
-- Slash commands register globally on first run (can take a minute to appear).
-- `activity.log` is a plain-text audit trail: who added/completed what, UTC timestamp.
-- Runs on any always-on box (a $5 VPS or the machine you already run Discord on).
-- Want webhooks instead of polling, per-member card assignment, or a web
-  dashboard? Each is a small add-on to this same codebase.
+## Layout
+
+- `pipeline/engine.py` state machine, role gates, versions, spend guard, backups
+- `pipeline/discord_app.py` panels, buttons, `/submit`
+- `pipeline/sync.py` outbox, Trello client, webhook check
+- `pipeline/dashboard.py` Owner page, separate read-only and admin links
+- `main.py` starts everything. Copy `settings.example` to `settings.local` and fill it in.
+
+Copyright A3E Ecosystem Inc.
