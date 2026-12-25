@@ -12,6 +12,8 @@ titles -> clips (2 finders) -> scripts -> voiceover -> edit -> thumbnails (1-3) 
 
 ![Owner dashboard](docs/dashboard.png)
 
+**Want a board like this for your team?** A3E Ecosystem Inc. builds approval workflows and dashboards for a fixed price, from C$1,000 for one workflow: [automation builds](https://a3eecosystem.com/automation-builder.html?utm_source=github&utm_medium=readme&utm_campaign=approval-bot).
+
 ## See it run (no accounts or keys)
 
 ```
